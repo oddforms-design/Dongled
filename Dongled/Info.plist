@@ -21,6 +21,12 @@
 		<string>ar</string>
 		<string>th</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Used to stream the iPad camera to your computer as a webcam.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_ipadcam._tcp</string>
+	</array>
 	<key>NSCameraUseExternalDeviceType</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

@@ -26,6 +26,12 @@ final class ViewController: UIViewController, CaptureManagerDelegate {
     // MARK: - Properties
     
     private let captureManager = CaptureManager()
+    private let webcam = WebcamStreamer()
+    private let webcamButton = UIButton(type: .system)
+    private let webcamLabel = UILabel()
+    private var webcamLabelTimer: Timer?
+    private var webcamButtonFadeTimer: Timer?
+    private static let webcamEnabledKey = "webcamEnabled"
     private var trackedDeviceIDs = Set<String>()
     private var needsSessionRestart = false
 
@@ -53,6 +59,7 @@ final class ViewController: UIViewController, CaptureManagerDelegate {
         captureManager.delegate = self
         view.backgroundColor = .black
         registerNotifications()
+        setupWebcamUI()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -95,6 +102,7 @@ final class ViewController: UIViewController, CaptureManagerDelegate {
         } else {
             print("Capture session already active. Skipping re-boot.")
         }
+        webcam.resumeIfNeeded()
     }
     
     // Passes background event to stop capture manager queue
@@ -404,5 +412,106 @@ extension ViewController: UIPointerInteractionDelegate {
             return
         }
         target.setValue(value, forKey: key)
+    }
+}
+
+
+// MARK: - Webcam (built-in camera streamed to the PC)
+extension ViewController {
+
+    fileprivate func setupWebcamUI() {
+        guard !captureManager.isRunningOnMac() else { return }
+
+        let config = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
+        webcamButton.setImage(UIImage(systemName: "web.camera", withConfiguration: config), for: .normal)
+        webcamButton.tintColor = .white
+        webcamButton.backgroundColor = UIColor(white: 0.1, alpha: 0.75)
+        webcamButton.layer.cornerRadius = 26
+        webcamButton.translatesAutoresizingMaskIntoConstraints = false
+        webcamButton.accessibilityLabel = "Webcam"
+        webcamButton.addTarget(self, action: #selector(toggleWebcam), for: .touchUpInside)
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(switchWebcamCamera(_:)))
+        webcamButton.addGestureRecognizer(longPress)
+        view.addSubview(webcamButton)
+
+        webcamLabel.textColor = .white
+        webcamLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        webcamLabel.backgroundColor = UIColor(white: 0.1, alpha: 0.75)
+        webcamLabel.layer.cornerRadius = 10
+        webcamLabel.layer.masksToBounds = true
+        webcamLabel.textAlignment = .center
+        webcamLabel.numberOfLines = 2
+        webcamLabel.alpha = 0
+        webcamLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webcamLabel)
+
+        NSLayoutConstraint.activate([
+            webcamButton.widthAnchor.constraint(equalToConstant: 52),
+            webcamButton.heightAnchor.constraint(equalToConstant: 52),
+            webcamButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            webcamButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+            webcamLabel.trailingAnchor.constraint(equalTo: webcamButton.leadingAnchor, constant: -10),
+            webcamLabel.centerYAnchor.constraint(equalTo: webcamButton.centerYAnchor),
+            webcamLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            webcamLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+        ])
+
+        // Tapping anywhere on the picture shows the button again
+        let tap = UITapGestureRecognizer(target: self, action: #selector(revealWebcamButton))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+
+        webcam.onStatus = { [weak self] text in self?.showWebcamStatus(text) }
+        if UserDefaults.standard.bool(forKey: Self.webcamEnabledKey) {
+            webcam.start()
+        }
+        refreshWebcamButton()
+    }
+
+    @objc fileprivate func toggleWebcam() {
+        if webcam.wantsRunning {
+            webcam.stop()
+        } else {
+            webcam.start()
+        }
+        UserDefaults.standard.set(webcam.wantsRunning, forKey: Self.webcamEnabledKey)
+        refreshWebcamButton()
+    }
+
+    @objc fileprivate func switchWebcamCamera(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        webcam.switchCamera()
+        if !webcam.wantsRunning {
+            showWebcamStatus(webcam.position == .front ? "Will use the front camera" : "Will use the back camera")
+        }
+        refreshWebcamButton()
+    }
+
+    @objc fileprivate func revealWebcamButton() {
+        refreshWebcamButton()
+    }
+
+    fileprivate func refreshWebcamButton() {
+        webcamButton.backgroundColor = webcam.wantsRunning
+            ? UIColor(red: 0.85, green: 0.15, blue: 0.15, alpha: 0.85)
+            : UIColor(white: 0.1, alpha: 0.75)
+        view.bringSubviewToFront(webcamButton)
+        view.bringSubviewToFront(webcamLabel)
+        UIView.animate(withDuration: 0.2) { self.webcamButton.alpha = 1 }
+        webcamButtonFadeTimer?.invalidate()
+        webcamButtonFadeTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
+            UIView.animate(withDuration: 0.6) { self?.webcamButton.alpha = 0.12 }
+        }
+    }
+
+    fileprivate func showWebcamStatus(_ text: String) {
+        webcamLabel.text = "  \(text)  "
+        view.bringSubviewToFront(webcamLabel)
+        UIView.animate(withDuration: 0.2) { self.webcamLabel.alpha = 1 }
+        refreshWebcamButton()
+        webcamLabelTimer?.invalidate()
+        webcamLabelTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+            UIView.animate(withDuration: 0.6) { self?.webcamLabel.alpha = 0 }
+        }
     }
 }

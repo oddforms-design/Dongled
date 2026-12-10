@@ -142,6 +142,11 @@ final class CaptureManager: NSObject {
             let session = AVCaptureSession()
             session.beginConfiguration()
 
+            /// Keep the capture card running when another camera/app is also on screen (iPadOS 16+)
+            if session.isMultitaskingCameraAccessSupported {
+                session.isMultitaskingCameraAccessEnabled = true
+            }
+
             /// Hand format control to selectBestFormat on mac instead of the default `.high` preset
             if self.isRunningOnMac() {
                 session.sessionPreset = .inputPriority
