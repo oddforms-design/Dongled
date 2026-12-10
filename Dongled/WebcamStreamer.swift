@@ -26,11 +26,25 @@ final class WebcamStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     private(set) var wantsRunning = false
     private(set) var position: AVCaptureDevice.Position = .front
 
+    /// On iPad the capture card owner hosts the camera in its multi-camera session
+    weak var host: CaptureManager? {
+        didSet {
+            host?.onWebcamSession = { [weak self] session, reason in
+                self?.sessionQueue.async { self?.hostDidUpdate(session, reason: reason) }
+            }
+        }
+    }
+
     private let sessionQueue = DispatchQueue(label: "com.Dongled.webcam.session")
     private let videoQueue = DispatchQueue(label: "com.Dongled.webcam.video")
     private let netQueue = DispatchQueue(label: "com.Dongled.webcam.net")
 
+    /// The session currently delivering camera frames (ours or the host's)
     private var session: AVCaptureSession?
+    private var ownsSession = false
+    private var hosted = false
+    private var camera: AVCaptureDevice?
+    private var output: AVCaptureVideoDataOutput?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var rotationObservation: NSKeyValueObservation?
     private var listener: NWListener?
@@ -85,7 +99,13 @@ final class WebcamStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard wantsRunning else { return }
         startListener()
         sessionQueue.async {
-            if self.session?.isRunning != true {
+            if self.hosted {
+                /// The host restarts its own session; only retry if it gave up
+                if self.session == nil {
+                    self.stopSession()
+                    self.startSession()
+                }
+            } else if self.session?.isRunning != true {
                 self.stopSession()
                 self.startSession()
             }
@@ -112,12 +132,32 @@ final class WebcamStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
 
     // MARK: - Capture
 
+    private func makeOutput() -> AVCaptureVideoDataOutput {
+        let output = AVCaptureVideoDataOutput()
+        output.alwaysDiscardsLateVideoFrames = true
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.setSampleBufferDelegate(self, queue: videoQueue)
+        return output
+    }
+
     private func startSession() {
-        guard wantsRunning, session == nil else { return }
+        guard wantsRunning, session == nil, !hosted else { return }
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else {
             status("Camera not found")
             return
         }
+        let output = makeOutput()
+        camera = device
+        self.output = output
+
+        if let host, host.canHostWebcam {
+            /// Share one multi-camera session with the capture card
+            hosted = true
+            status("Starting webcam…")
+            host.setWebcam(camera: device, output: output)
+            return
+        }
+
         let session = AVCaptureSession()
         session.beginConfiguration()
         if session.isMultitaskingCameraAccessSupported {
@@ -141,10 +181,6 @@ final class WebcamStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             session.commitConfiguration()
             return
         }
-        let output = AVCaptureVideoDataOutput()
-        output.alwaysDiscardsLateVideoFrames = true
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        output.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(output) { session.addOutput(output) }
         session.commitConfiguration()
 
@@ -155,8 +191,36 @@ final class WebcamStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             device.unlockForConfiguration()
         } catch {}
 
-        // Keep the picture upright whatever way the iPad is held
-        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        ownsSession = true
+        adopt(session)
+        session.startRunning()
+        announceOn()
+    }
+
+    /// The host built (or rebuilt) a session carrying our output, or could not.
+    private func hostDidUpdate(_ newSession: AVCaptureSession?, reason: String) {
+        guard hosted, wantsRunning else { return }
+        if let old = session { NotificationCenter.default.removeObserver(self, name: nil, object: old) }
+        session = nil
+        guard let newSession else {
+            if reason != "off" { status("Webcam unavailable: \(reason)") }
+            return
+        }
+        adopt(newSession)
+        announceOn()
+    }
+
+    private func adopt(_ session: AVCaptureSession) {
+        self.session = session
+        if let camera, let output { setUpRotation(camera: camera, output: output) }
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionInterrupted(_:)), name: AVCaptureSession.wasInterruptedNotification, object: session)
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionInterruptionEnded(_:)), name: AVCaptureSession.interruptionEndedNotification, object: session)
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionRuntimeError(_:)), name: AVCaptureSession.runtimeErrorNotification, object: session)
+    }
+
+    // Keep the picture upright whatever way the iPad is held
+    private func setUpRotation(camera: AVCaptureDevice, output: AVCaptureVideoDataOutput) {
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: nil)
         rotationCoordinator = coordinator
         let applyRotation: () -> Void = { [weak output, weak coordinator] in
             guard let connection = output?.connection(with: .video), let coordinator else { return }
@@ -167,26 +231,30 @@ final class WebcamStreamer: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] _, _ in
             self?.sessionQueue.async { applyRotation() }
         }
+    }
 
-        NotificationCenter.default.addObserver(self, selector: #selector(sessionInterrupted(_:)), name: AVCaptureSession.wasInterruptedNotification, object: session)
-        NotificationCenter.default.addObserver(self, selector: #selector(sessionInterruptionEnded(_:)), name: AVCaptureSession.interruptionEndedNotification, object: session)
-        NotificationCenter.default.addObserver(self, selector: #selector(sessionRuntimeError(_:)), name: AVCaptureSession.runtimeErrorNotification, object: session)
-
-        self.session = session
-        session.startRunning()
+    private func announceOn() {
         let cam = position == .front ? "front" : "back"
-        status("Webcam on (\(cam)) • \(Self.localIPAddress() ?? "iPad"):\(Self.port)")
+        let mode = (session is AVCaptureMultiCamSession) ? " + capture" : ""
+        status("Webcam on (\(cam)\(mode)) • \(Self.localIPAddress() ?? "iPad"):\(Self.port)")
     }
 
     private func stopSession() {
-        guard let session else { return }
-        NotificationCenter.default.removeObserver(self, name: nil, object: session)
+        if let session { NotificationCenter.default.removeObserver(self, name: nil, object: session) }
         rotationObservation = nil
         rotationCoordinator = nil
-        session.stopRunning()
-        session.inputs.forEach { session.removeInput($0) }
-        session.outputs.forEach { session.removeOutput($0) }
-        self.session = nil
+        if hosted {
+            hosted = false
+            host?.setWebcam(camera: nil, output: nil)
+        } else if ownsSession, let session {
+            session.stopRunning()
+            session.inputs.forEach { session.removeInput($0) }
+            session.outputs.forEach { session.removeOutput($0) }
+        }
+        ownsSession = false
+        session = nil
+        camera = nil
+        output = nil
     }
 
     @objc private func sessionInterrupted(_ note: Notification) {

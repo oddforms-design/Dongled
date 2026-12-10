@@ -32,6 +32,20 @@ final class CaptureManager: NSObject {
     private weak var presentingViewController: UIViewController?
     private var lastPresentedDeviceIdentifiers = Set<String>()
 
+    // MARK: Webcam hosting (iPad)
+    // iPadOS runs only one capture session at a time, so the built-in camera used by
+    // WebcamStreamer joins the capture card in a single AVCaptureMultiCamSession.
+    private var externalDevice: AVCaptureDevice?
+    private var webcamCamera: AVCaptureDevice?
+    private var webcamOutput: AVCaptureVideoDataOutput?
+    private var webcamOnlySession: AVCaptureSession?
+    /// Called on the session queue with the session now carrying the webcam output, or nil and a reason
+    var onWebcamSession: ((AVCaptureSession?, String) -> Void)?
+
+    var canHostWebcam: Bool {
+        !isRunningOnMac() && AVCaptureMultiCamSession.isMultiCamSupported
+    }
+
     // True while a session is running with at least one input
     var hasValidSession: Bool {
         sessionQueue.sync {
@@ -112,6 +126,7 @@ final class CaptureManager: NSObject {
         /// No device → remain scanning
         guard let device = discovery.devices.first else {
             print("No external video device found. Remaining idle.")
+            startWebcamOnlySession()
             DispatchQueue.main.async { self.updateState(.scanning) }
             return
         }
@@ -138,47 +153,231 @@ final class CaptureManager: NSObject {
     // Initializes a new AVCaptureSession and set device inputs
     private func configureSession(with device: AVCaptureDevice) {
         sessionQueue.async { [weak self] in
+            self?.buildAndStartSession(with: device, startAudio: true)
+        }
+    }
+
+    // Builds the capture card session (with the webcam camera when requested) and starts it. Session queue only.
+    private func buildAndStartSession(with device: AVCaptureDevice, startAudio: Bool) {
+        externalDevice = device
+        stopWebcamOnlySession()
+
+        var built: AVCaptureSession?
+        if let camera = webcamCamera, let output = webcamOutput, canHostWebcam {
+            let (multi, reason) = makeMultiCamSession(external: device, camera: camera, output: output)
+            built = multi
+            onWebcamSession?(multi, reason)
+        }
+
+        let session = built ?? makeSingleSession(with: device)
+        captureSession = session
+        startSession()
+
+        guard startAudio else { return }
+        /// Macs can have several USB audio devices; auto-select or ask the user
+        if isRunningOnMac() {
+            startAudioForMac()
+        } else {
+            audioManager.startEngineInputPassThrough()
+        }
+    }
+
+    // Plain single-input session for the capture card
+    private func makeSingleSession(with device: AVCaptureDevice) -> AVCaptureSession {
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+
+        /// Keep the capture card running when another camera/app is also on screen (iPadOS 16+)
+        if session.isMultitaskingCameraAccessSupported {
+            session.isMultitaskingCameraAccessEnabled = true
+        }
+
+        /// Hand format control to selectBestFormat on mac instead of the default `.high` preset
+        if self.isRunningOnMac() {
+            session.sessionPreset = .inputPriority
+        }
+
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            if session.canAddInput(input) {
+                session.addInput(input)
+                print("Added device input")
+            }
+        } catch {
+            print("Failed to add device input: \(error)")
+        }
+
+        /// Select the best format for Mac devices
+        if self.isRunningOnMac() {
+            self.selectBestFormat(for: device)
+        }
+
+        session.commitConfiguration()
+        return session
+    }
+
+    // MARK: - Webcam (iPad)
+
+    /// Adds (camera + output) to the capture pipeline, or removes it when both are nil.
+    func setWebcam(camera: AVCaptureDevice?, output: AVCaptureVideoDataOutput?) {
+        sessionQueue.async { [weak self] in
             guard let self = self else { return }
-            let session = AVCaptureSession()
-            session.beginConfiguration()
+            self.webcamCamera = camera
+            self.webcamOutput = output
+            self.stopWebcamOnlySession()
 
-            /// Keep the capture card running when another camera/app is also on screen (iPadOS 16+)
-            if session.isMultitaskingCameraAccessSupported {
-                session.isMultitaskingCameraAccessEnabled = true
-            }
-
-            /// Hand format control to selectBestFormat on mac instead of the default `.high` preset
-            if self.isRunningOnMac() {
-                session.sessionPreset = .inputPriority
-            }
-
-            do {
-                let input = try AVCaptureDeviceInput(device: device)
-                if session.canAddInput(input) {
-                    session.addInput(input)
-                    print("Added device input")
-                }
-            } catch {
-                print("Failed to add device input: \(error)")
-            }
-
-            /// Select the best format for Mac devices
-            if self.isRunningOnMac() {
-                self.selectBestFormat(for: device)
-            }
-
-            session.commitConfiguration()
-
-            self.captureSession = session
-            self.startSession()
-
-            /// Macs can have several USB audio devices; auto-select or ask the user
-            if self.isRunningOnMac() {
-                self.startAudioForMac()
+            if let device = self.externalDevice, let old = self.captureSession {
+                /// Rebuild the capture card session with or without the camera
+                old.stopRunning()
+                old.inputs.forEach { old.removeInput($0) }
+                old.outputs.forEach { old.removeOutput($0) }
+                self.captureSession = nil
+                self.buildAndStartSession(with: device, startAudio: false)
+            } else if camera != nil {
+                self.startWebcamOnlySession()
             } else {
-                self.audioManager.startEngineInputPassThrough()
+                self.onWebcamSession?(nil, "off")
             }
         }
+    }
+
+    // Camera alone, used while no capture card is connected. Session queue only.
+    private func startWebcamOnlySession() {
+        guard let camera = webcamCamera, let output = webcamOutput, webcamOnlySession == nil else { return }
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        if session.isMultitaskingCameraAccessSupported {
+            session.isMultitaskingCameraAccessEnabled = true
+        }
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        }
+        guard let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) else {
+            session.commitConfiguration()
+            onWebcamSession?(nil, "camera unavailable")
+            return
+        }
+        session.addInput(input)
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            onWebcamSession?(nil, "camera output refused")
+            return
+        }
+        session.addOutput(output)
+        session.commitConfiguration()
+        Self.lockFrameRate(camera, fps: 30)
+        webcamOnlySession = session
+        onWebcamSession?(session, "")
+        session.startRunning()
+    }
+
+    private func stopWebcamOnlySession() {
+        guard let session = webcamOnlySession else { return }
+        session.stopRunning()
+        session.inputs.forEach { session.removeInput($0) }
+        session.outputs.forEach { session.removeOutput($0) }
+        webcamOnlySession = nil
+    }
+
+    // Capture card + built-in camera in one session. Returns nil and a reason if the hardware refuses.
+    private func makeMultiCamSession(external: AVCaptureDevice,
+                                     camera: AVCaptureDevice,
+                                     output: AVCaptureVideoDataOutput) -> (AVCaptureSession?, String) {
+        let externalFormats = Self.multiCamFormats(external, maxWidth: 1920).sorted { Self.area($0) > Self.area($1) }
+        let cameraFormats = Self.multiCamFormats(camera, maxWidth: 1920).sorted {
+            /// Prefer 1280×720, then larger, to keep the hardware cost low
+            abs(Self.area($0) - 1280 * 720) < abs(Self.area($1) - 1280 * 720)
+        }
+        print("MultiCam formats: card \(externalFormats.count), camera \(cameraFormats.count)")
+        guard !externalFormats.isEmpty else { return (nil, "capture card has no multi-camera format") }
+        guard !cameraFormats.isEmpty else { return (nil, "camera has no multi-camera format") }
+
+        let session = AVCaptureMultiCamSession()
+        session.beginConfiguration()
+        if session.isMultitaskingCameraAccessSupported {
+            session.isMultitaskingCameraAccessEnabled = true
+        }
+
+        func fail(_ reason: String) -> (AVCaptureSession?, String) {
+            session.commitConfiguration()
+            session.inputs.forEach { session.removeInput($0) }
+            session.outputs.forEach { session.removeOutput($0) }
+            print("MultiCam failed: \(reason)")
+            return (nil, reason)
+        }
+
+        guard let externalInput = try? AVCaptureDeviceInput(device: external),
+              session.canAddInput(externalInput) else { return fail("capture card input refused") }
+        session.addInputWithNoConnections(externalInput)
+
+        guard let cameraInput = try? AVCaptureDeviceInput(device: camera),
+              session.canAddInput(cameraInput) else { return fail("camera input refused") }
+        session.addInputWithNoConnections(cameraInput)
+
+        guard session.canAddOutput(output) else { return fail("camera output refused") }
+        session.addOutputWithNoConnections(output)
+
+        guard let cameraPort = cameraInput.ports.first(where: { $0.mediaType == .video }) else {
+            return fail("camera port missing")
+        }
+        let connection = AVCaptureConnection(inputPorts: [cameraPort], output: output)
+        guard session.canAddConnection(connection) else { return fail("camera connection refused") }
+        session.addConnection(connection)
+
+        /// Pick the largest card format that fits the hardware budget together with the camera
+        var fits = false
+        search: for externalFormat in externalFormats {
+            for cameraFormat in cameraFormats {
+                Self.apply(externalFormat, to: external)
+                Self.apply(cameraFormat, to: camera)
+                if session.hardwareCost <= 1.0 {
+                    fits = true
+                    print("MultiCam cost \(session.hardwareCost): card \(Self.describe(externalFormat)), camera \(Self.describe(cameraFormat))")
+                    break search
+                }
+            }
+        }
+        guard fits else { return fail("too heavy for the hardware (cost \(String(format: "%.2f", session.hardwareCost)))") }
+
+        session.commitConfiguration()
+        Self.lockFrameRate(camera, fps: 30)
+        return (session, "")
+    }
+
+    private static func multiCamFormats(_ device: AVCaptureDevice, maxWidth: Int32) -> [AVCaptureDevice.Format] {
+        device.formats.filter {
+            $0.isMultiCamSupported && CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= maxWidth
+        }
+    }
+
+    private static func area(_ format: AVCaptureDevice.Format) -> Int {
+        let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return Int(d.width) * Int(d.height)
+    }
+
+    private static func describe(_ format: AVCaptureDevice.Format) -> String {
+        let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return "\(d.width)×\(d.height)"
+    }
+
+    private static func apply(_ format: AVCaptureDevice.Format, to device: AVCaptureDevice) {
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            device.unlockForConfiguration()
+        } catch {
+            print("Failed to set format on \(device.localizedName): \(error)")
+        }
+    }
+
+    private static func lockFrameRate(_ device: AVCaptureDevice, fps: Int32) {
+        let supported = device.activeFormat.videoSupportedFrameRateRanges.contains {
+            $0.minFrameRate <= Float64(fps) && Float64(fps) <= $0.maxFrameRate
+        }
+        guard supported, (try? device.lockForConfiguration()) != nil else { return }
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: fps)
+        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: fps)
+        device.unlockForConfiguration()
     }
 
     // MARK: - Start Session
@@ -189,8 +388,13 @@ final class CaptureManager: NSObject {
                   let session = self.captureSession,
                   !session.isRunning,
                   !session.inputs.isEmpty else { return }
-            let connectedInputIDs = session.inputs.compactMap { ($0 as? AVCaptureDeviceInput)?.device.uniqueID }
-            guard connectedInputIDs.allSatisfy({ self.isDeviceStillConnected(withID: $0) }) else {
+            /// Only the capture card is validated; the built-in webcam camera is always present
+            let connectedInputIDs = session.inputs
+                .compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+                .filter { $0.deviceType == .external }
+                .map(\.uniqueID)
+            guard !connectedInputIDs.isEmpty,
+                  connectedInputIDs.allSatisfy({ self.isDeviceStillConnected(withID: $0) }) else {
                 print("Graph Error. Returning to scanning.")
                 session.stopRunning()
                 session.inputs.forEach { session.removeInput($0) }
@@ -209,14 +413,36 @@ final class CaptureManager: NSObject {
         guard let session = captureSession else { return }
         previewLayer?.removeFromSuperlayer()
 
-        let layer = AVCaptureVideoPreviewLayer(session: session)
+        let externalInput = session.inputs
+            .compactMap { $0 as? AVCaptureDeviceInput }
+            .first { $0.device.deviceType == .external }
+
+        let layer: AVCaptureVideoPreviewLayer
+        if let multi = session as? AVCaptureMultiCamSession,
+           let port = externalInput?.ports.first(where: { $0.mediaType == .video }) {
+            /// Multi-camera sessions need an explicit capture card → preview connection
+            layer = AVCaptureVideoPreviewLayer(sessionWithNoConnection: multi)
+            let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: layer)
+            multi.beginConfiguration()
+            multi.connections
+                .filter { $0.videoPreviewLayer != nil }
+                .forEach { multi.removeConnection($0) }
+            if multi.canAddConnection(connection) {
+                multi.addConnection(connection)
+            } else {
+                print("MultiCam: preview connection refused")
+            }
+            multi.commitConfiguration()
+        } else {
+            layer = AVCaptureVideoPreviewLayer(session: session)
+        }
         previewLayer = layer
         layer.frame = view.bounds
         layer.videoGravity = .resizeAspect
         view.layer.insertSublayer(layer, at: 0)
         print("Starting Video Preview Layer.")
 
-        if let deviceInput = session.inputs.first as? AVCaptureDeviceInput {
+        if let deviceInput = externalInput {
             rotationCoordinator = AVCaptureDevice.RotationCoordinator(
                 device: deviceInput.device,
                 previewLayer: layer
@@ -574,6 +800,11 @@ final class CaptureManager: NSObject {
             self.captureSession?.inputs.forEach { self.captureSession?.removeInput($0) }
             self.captureSession?.outputs.forEach { self.captureSession?.removeOutput($0) }
             self.captureSession = nil
+            self.externalDevice = nil
+            /// Keep the webcam going on its own while the capture card is away
+            if self.webcamCamera != nil {
+                self.startWebcamOnlySession()
+            }
         }
         audioManager.stopEnginePassThrough()
         updateState(.scanning)

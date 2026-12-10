@@ -461,6 +461,7 @@ extension ViewController {
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
 
+        webcam.host = captureManager
         webcam.onStatus = { [weak self] text in self?.showWebcamStatus(text) }
         if UserDefaults.standard.bool(forKey: Self.webcamEnabledKey) {
             webcam.start()
